@@ -1,1 +1,12 @@
 /target
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+
+# Rust/Cargo
+/target/
+/**/target/
+**/*.rs.bk    # rustfmt backup files

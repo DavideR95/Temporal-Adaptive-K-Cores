@@ -1,0 +1,224 @@
+#![allow(dead_code)]
+
+use crate::message_manager::{Message, MessageManager};
+use crate::temporal_node::TemporalNode;
+use bitvec::prelude::*;
+use std::fmt;
+use std::fmt::Debug;
+use std::hash::Hash;
+
+#[derive(Debug)]
+pub struct TemporalGraph<'a, T>
+where
+    T: Copy + Into<usize> + Hash + Eq + Default + std::cmp::Ord + Debug + From<usize>,
+{
+    nodes: Vec<TemporalNode<T>>,
+    aggr: fn(&BitVec) -> bool,
+    msg_mgr: &'a mut MessageManager,
+}
+
+impl<'a, T> TemporalGraph<'a, T>
+where
+    T: Copy + Into<usize> + Hash + Eq + Default + std::cmp::Ord + Debug + From<usize>,
+{
+    /// Creates an empty TemporalGraph.
+    pub fn new(func: fn(&BitVec) -> bool, msgmgr: &'a mut MessageManager) -> Self {
+        TemporalGraph {
+            nodes: Vec::new(),
+            aggr: func,
+            msg_mgr: msgmgr,
+        }
+    }
+
+    pub fn new_snapshot(&mut self, adjlist: &Vec<(T, T)>, timestamp: usize) {
+        for node in &mut self.nodes {
+            node.advance_time();
+        }
+        for &(u, v) in adjlist {
+            assert_ne!(u, v);
+            let u_index: usize = u.into();
+            let v_index: usize = v.into();
+
+            // Ensure the nodes exist in the graph
+            if u_index >= self.nodes.len() {
+                self.nodes
+                    .resize_with(u_index + 1, || TemporalNode::new(self.aggr, timestamp));
+            }
+            if v_index >= self.nodes.len() {
+                self.nodes
+                    .resize_with(v_index + 1, || TemporalNode::new(self.aggr, timestamp));
+            }
+
+            self.nodes[u_index].set_id(u);
+            self.nodes[v_index].set_id(v);
+
+            // Add the edge to both nodes
+            self.nodes[u_index].add_neighbor_latest_timestamp(v);
+            self.nodes[v_index].add_neighbor_latest_timestamp(u);
+        }
+        for node in &mut self.nodes {
+            node.finalize_update();
+        }
+    }
+
+    pub fn k_core_from_coreness(&self) -> Vec<Vec<T>> {
+        let mut k_cores = vec![Vec::new(); self.nodes.len()];
+
+        for node in &self.nodes {
+            if let Some(id) = node.id() {
+                let coreness = node.coreness();
+                if coreness < k_cores.len() {
+                    k_cores[coreness].push(id);
+                }
+            }
+        }
+
+        for k_core in &mut k_cores {
+            k_core.sort();
+        }
+
+        while let Some(last) = k_cores.last() {
+            if last.is_empty() {
+                k_cores.pop();
+            } else {
+                break;
+            }
+        }
+
+        k_cores
+    }
+
+    pub fn get_node(&self, id: usize) -> &TemporalNode<T> {
+        &self.nodes[id]
+    }
+
+    pub fn get_n(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns a slice of all nodes.
+    pub fn nodes(&self) -> &[TemporalNode<T>] {
+        &self.nodes
+    }
+
+    pub fn run_full_coreness(&mut self) {
+        for node in &mut self.nodes {
+            node.set_coreness(usize::MAX);
+            node.clear_estimate();
+
+            if node.degree() > 0 {
+                node.set_coreness(node.degree());
+                node.set_changed(true);
+            } else {
+                node.set_changed(false);
+            }
+        }
+
+        // println!("Inizio chiamata"); // Va in loop al primo while???
+
+        let mut go_on = true;
+        while go_on {
+            // print!("Loop? ");
+            for node in &mut self.nodes {
+                if node.has_changed_backup() {
+                    if let Some(cness) = node.send_coreness_backup() {
+                        self.msg_mgr.take_broadcast_message(Some(Message::new(
+                            node.id_index().unwrap(),
+                            None,
+                            cness,
+                        )));
+                    }
+                    //println!("Il nodo cambiato è: {:?}", node);
+                }
+            }
+
+            while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
+                let neighbors = self.nodes[msg.from()].get_neighbors();
+                for &neigh in &neighbors {
+                    assert_ne!(msg.from(), neigh.into());
+                    self.nodes[neigh.into()]
+                        .receive_coreness_update_backup(msg.from().into(), msg.content() as usize); // Implementare questo
+                }
+            }
+
+            go_on = self.nodes.iter().any(|n| n.has_changed_backup());
+        }
+    }
+
+    pub fn run_new_coreness(&mut self) {
+        for node in &mut self.nodes {
+            node.set_coreness(usize::MAX);
+            node.clear_estimate();
+
+            if node.degree() > 0 {
+                node.set_coreness(node.degree());
+                node.set_changed(true);
+            } else {
+                node.set_changed(false);
+            }
+        }
+
+        // println!("Inizio chiamata"); // Va in loop al primo while???
+
+        let mut go_on = true;
+        while go_on {
+            // print!("Loop? ");
+            for node in &mut self.nodes {
+                if node.has_changed() {
+                    if let Some(cness) = node.send_coreness() {
+                        self.msg_mgr.take_broadcast_message(Some(Message::new(
+                            node.id_index().unwrap(),
+                            None,
+                            cness,
+                        )));
+                    }
+                    //println!("Il nodo cambiato è: {:?}", node);
+                }
+            }
+
+            while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
+                let neighbors = self.nodes[msg.from()].get_neighbors();
+                for &neigh in &neighbors {
+                    assert_ne!(msg.from(), neigh.into());
+                    self.nodes[neigh.into()]
+                        .receive_coreness_update(msg.from().into(), msg.content() as usize); // Implementare questo
+                }
+            }
+
+            go_on = self.nodes.iter().any(|n| n.has_changed());
+        }
+    }
+}
+
+impl<'a, T> fmt::Display for TemporalGraph<'a, T>
+where
+    T: Copy + Into<usize> + Hash + Eq + Default + Ord + Debug + From<usize>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "TemporalGraph with {} nodes:", self.nodes.len())?;
+        for node in &self.nodes {
+            if node.id().is_some() {
+                write!(
+                    f,
+                    "[Nodo: {} corenes: {} [",
+                    node.id().unwrap().into(),
+                    node.coreness()
+                )?;
+                let neighs = node.get_neighbors();
+                // for neigh in &neighs {
+                //     write!(f, "");
+                // }
+                write!(
+                    f,
+                    "i veri neighs ({}): {:?}, la sua estimate è: {:?}",
+                    neighs.len(),
+                    neighs,
+                    node.get_estimate()
+                )?;
+                writeln!(f, "]")?;
+            }
+        }
+
+        Ok(())
+    }
+}

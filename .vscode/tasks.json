@@ -1,0 +1,36 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Cargo Run with Arguments",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"run",
+				"--release",
+				"--",
+				"${input:arg1}",
+				"${input:arg2}"
+			],
+			"group": "build",
+			"isBackground": false,
+			"problemMatcher": [
+				"$rustc"
+			]
+		}
+	],
+	"inputs": [
+		{
+			"id": "arg1",
+			"description": "Graph file path",
+			"type": "promptString",
+			"default": "/media/hd/rucci-hd/dataset/temporal/as-733/as-733-complete.txt"
+		},
+		{
+			"id": "arg2",
+			"description": "Snapshot length",
+			"type": "promptString",
+			"default": "7"
+		}
+	]
+}
