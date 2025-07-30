@@ -10,7 +10,15 @@ use std::hash::Hash;
 #[derive(Debug)]
 pub struct TemporalGraph<'a, T>
 where
-    T: Copy + Into<usize> + Hash + Eq + Default + std::cmp::Ord + Debug + From<usize>,
+    T: Copy
+        + Into<usize>
+        + Hash
+        + Eq
+        + Default
+        + std::cmp::Ord
+        + Debug
+        + From<usize>
+        + std::fmt::Display,
 {
     nodes: Vec<TemporalNode<T>>,
     aggr: fn(&BitVec) -> bool,
@@ -19,7 +27,15 @@ where
 
 impl<'a, T> TemporalGraph<'a, T>
 where
-    T: Copy + Into<usize> + Hash + Eq + Default + std::cmp::Ord + Debug + From<usize>,
+    T: Copy
+        + Into<usize>
+        + Hash
+        + Eq
+        + Default
+        + std::cmp::Ord
+        + Debug
+        + From<usize>
+        + std::fmt::Display,
 {
     /// Creates an empty TemporalGraph.
     pub fn new(func: fn(&BitVec) -> bool, msgmgr: &'a mut MessageManager) -> Self {
@@ -147,33 +163,56 @@ where
 
     pub fn run_new_coreness(&mut self) {
         for node in &mut self.nodes {
-            node.set_coreness(usize::MAX);
-            node.clear_estimate();
-
-            if node.degree() > 0 {
-                node.set_coreness(node.degree());
-                node.set_changed(true);
-            } else {
+            if node.has_new_neighbors() {
+                if node.coreness() == usize::MAX {
+                    let deg = node.degree();
+                    if deg > 0 {
+                        node.set_coreness(deg);
+                    } else {
+                        node.set_changed(false);
+                        continue; // Skip this node if it is isolated
+                    }
+                }
+            } else if node.degree() == 0 {
+                node.set_coreness(usize::MAX);
                 node.set_changed(false);
+                continue;
             }
         }
 
-        // println!("Inizio chiamata"); // Va in loop al primo while???
+        //println!("Inizio chiamata"); // Va in loop al primo while???
 
         let mut go_on = true;
         while go_on {
             // print!("Loop? ");
-            for node in &mut self.nodes {
+            // Qui raccolgo i primi messaggi di ciascun nodo
+            for i in 0..self.nodes.len() {
+                let node = &mut self.nodes[i];
                 if node.has_changed() {
-                    if let Some(cness) = node.send_coreness() {
-                        self.msg_mgr.take_broadcast_message(Some(Message::new(
-                            node.id_index().unwrap(),
-                            None,
-                            cness,
-                        )));
+                    if let Some(msg) = node.send_coreness() {
+                        let node_index = i;
+                        if msg.1.is_empty() {
+                            // Standard broadcast message
+                            self.msg_mgr.take_broadcast_message(Some(Message::new(
+                                node_index, None, msg.0,
+                            )));
+                        } else {
+                            for &recipient in msg.1 {
+                                self.msg_mgr.take_point_to_point_message(Some(Message::new(
+                                    node_index,
+                                    Some(recipient.into()),
+                                    msg.0,
+                                )));
+                            }
+                        }
                     }
                     //println!("Il nodo cambiato è: {:?}", node);
                 }
+            }
+
+            while let Some(msg) = self.msg_mgr.get_next_single_message() {
+                self.nodes[msg.to().unwrap()]
+                    .receive_degree_update(msg.from().into(), msg.content() as usize);
             }
 
             while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
@@ -185,14 +224,21 @@ where
                 }
             }
 
-            go_on = self.nodes.iter().any(|n| n.has_changed());
+            go_on = self.nodes.iter().any(|n| {
+                if n.has_changed() {
+                    // println!("{:?} ha changed", n.id().unwrap());
+                    // println!("{}", n);
+                    return true;
+                }
+                false
+            });
         }
     }
 }
 
 impl<'a, T> fmt::Display for TemporalGraph<'a, T>
 where
-    T: Copy + Into<usize> + Hash + Eq + Default + Ord + Debug + From<usize>,
+    T: Copy + Into<usize> + Hash + Eq + Default + Ord + Debug + From<usize> + std::fmt::Display,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "TemporalGraph with {} nodes:", self.nodes.len())?;

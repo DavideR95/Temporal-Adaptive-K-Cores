@@ -20,6 +20,10 @@ impl Message {
         self.from
     }
 
+    pub fn to(&self) -> Option<usize> {
+        self.to
+    }
+
     pub fn content(&self) -> i32 {
         self.content
     }
@@ -28,6 +32,7 @@ impl Message {
 #[derive(Debug, Clone)]
 pub struct MessageManager {
     broadcast_msgs: Vec<Message>,
+    single_msgs: Vec<Message>,
     total_msgs: usize,
 }
 
@@ -36,6 +41,7 @@ impl MessageManager {
         Self {
             total_msgs: 0,
             broadcast_msgs: vec![],
+            single_msgs: vec![],
         }
     }
 
@@ -49,8 +55,28 @@ impl MessageManager {
         self.total_msgs += 1;
     }
 
+    pub fn take_point_to_point_message(&mut self, message: Option<Message>) {
+        if message.is_none() {
+            return;
+        }
+
+        let msg = message.unwrap();
+
+        if self.single_msgs.is_empty() {
+            self.total_msgs += 1;
+        } else if self.single_msgs.last().unwrap().from() != msg.from() {
+            self.total_msgs += 1;
+        }
+
+        self.single_msgs.push(msg);
+    }
+
     pub fn get_next_broadcast_message(&mut self) -> Option<Message> {
         self.broadcast_msgs.pop()
+    }
+
+    pub fn get_next_single_message(&mut self) -> Option<Message> {
+        self.single_msgs.pop()
     }
 
     pub fn total_messages(&self) -> usize {

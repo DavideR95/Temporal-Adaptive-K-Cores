@@ -79,33 +79,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut mism: usize = 0;
+    let mut total_calcs: usize = 0;
 
     for (i, bucket) in buckets.iter().enumerate() {
         temporal_graph.new_snapshot(bucket, i + 1);
         temporal_graph_backup.new_snapshot(bucket, i + 1);
 
-        if i >= 4 {
-            // println!("{}", temporal_graph);
-            temporal_graph_backup.run_full_coreness();
-            // let kcore_corretti = temporal_graph_backup.k_core_from_coreness();
+        // if i >= 4 {
+        // println!("{}", temporal_graph);
+        temporal_graph_backup.run_full_coreness();
+        // let kcore_corretti = temporal_graph_backup.k_core_from_coreness();
 
-            temporal_graph.run_new_coreness();
-            // let kcore_new = temporal_graph.k_core_from_coreness();
+        temporal_graph.run_new_coreness();
+        // let kcore_new = temporal_graph.k_core_from_coreness();
 
-            let old_mism = mism;
+        let old_mism = mism;
 
-            for v in 0..temporal_graph.get_n() {
-                if temporal_graph_backup.get_node(v).coreness()
-                    != temporal_graph.get_node(v).coreness()
-                {
-                    mism += 1;
-                }
-                // println!("{v}");
+        for v in 0..temporal_graph.get_n() {
+            if temporal_graph_backup.get_node(v).coreness() != temporal_graph.get_node(v).coreness()
+            {
+                mism += 1;
+                // println!(
+                //     "{v} doveva avere coreness {} e invece ha {}",
+                //     temporal_graph_backup.get_node(v).coreness(),
+                //     temporal_graph.get_node(v).coreness()
+                // );
+                // println!("{}", temporal_graph.get_node(v));
             }
-            if mism > old_mism {
-                //break;
-            }
+            total_calcs += 1;
         }
+        if mism > old_mism {
+            // break;
+        }
+        // }
 
         // Quindi: new neighbor che si fa?
         // Togliere inizializzazione da new_coreness
@@ -117,7 +123,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // println!("K-core: {:?}", temporal_graph.k_core_from_coreness());
     }
 
-    println!("\nMessaggi totali: {}", message_manager.total_messages());
+    println!(
+        "Mismatches: {} over {} total ({:.2}%)",
+        mism.to_string()
+            .as_bytes()
+            .rchunks(3)
+            .rev()
+            .map(std::str::from_utf8)
+            .collect::<Result<Vec<&str>, _>>()
+            .unwrap()
+            .join("."),
+        total_calcs
+            .to_string()
+            .as_bytes()
+            .rchunks(3)
+            .rev()
+            .map(std::str::from_utf8)
+            .collect::<Result<Vec<&str>, _>>()
+            .unwrap()
+            .join("."),
+        mism as f64 / total_calcs as f64
+    );
+    println!(
+        "Messaggi totali nuovo metodo: {}",
+        message_manager.total_messages()
+    );
+    println!(
+        "Messaggi totali Montresor: {}",
+        message_manager_backup.total_messages()
+    );
 
     Ok(())
 }
