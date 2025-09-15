@@ -33,13 +33,15 @@ impl Message {
 pub struct MessageManager {
     broadcast_msgs: Vec<Message>,
     single_msgs: Vec<Message>,
-    total_msgs: usize,
+    total_broadcast_messages: usize,
+    total_point_messages: usize,
 }
 
 impl MessageManager {
     pub fn new() -> Self {
         Self {
-            total_msgs: 0,
+            total_broadcast_messages: 0,
+            total_point_messages: 0,
             broadcast_msgs: vec![],
             single_msgs: vec![],
         }
@@ -52,7 +54,7 @@ impl MessageManager {
 
         self.broadcast_msgs.push(message.unwrap());
 
-        self.total_msgs += 1;
+        self.total_broadcast_messages += 1;
     }
 
     pub fn take_point_to_point_message(&mut self, message: Option<Message>) {
@@ -62,10 +64,8 @@ impl MessageManager {
 
         let msg = message.unwrap();
 
-        if self.single_msgs.is_empty() {
-            self.total_msgs += 1;
-        } else if self.single_msgs.last().unwrap().from() != msg.from() {
-            self.total_msgs += 1;
+        if self.single_msgs.is_empty() || self.single_msgs.last().unwrap().from() != msg.from() {
+            self.total_point_messages += 1;
         }
 
         self.single_msgs.push(msg);
@@ -80,6 +80,18 @@ impl MessageManager {
     }
 
     pub fn total_messages(&self) -> usize {
-        self.total_msgs
+        self.total_broadcast_messages + self.total_point_messages
+    }
+
+    pub fn total_point_messages(&self) -> usize {
+        self.total_point_messages
+    }
+
+    pub fn total_broadcast_messages(&self) -> usize {
+        self.total_broadcast_messages
+    }
+
+    pub fn increase_single_counter(&mut self) {
+        self.total_point_messages += 1;
     }
 }

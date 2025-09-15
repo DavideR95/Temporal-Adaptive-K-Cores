@@ -112,9 +112,64 @@ where
         self.nodes.len()
     }
 
+    pub fn get_actual_number_of_nodes(&self) -> usize {
+        let mut count = 0;
+        for node in &self.nodes {
+            if node.id().is_some() && node.degree() > 0 {
+                count += 1;
+            }
+        }
+
+        count
+    }
+
     /// Returns a slice of all nodes.
     pub fn nodes(&self) -> &[TemporalNode<T>] {
         &self.nodes
+    }
+
+    pub fn get_coreness_array(&self) -> Vec<Vec<T>> {
+        let mut ans: Vec<Vec<T>> = vec![];
+
+        let max_coreness = self
+            .nodes
+            .iter()
+            .map(|node| {
+                if node.coreness() < usize::MAX {
+                    node.coreness()
+                } else {
+                    0
+                }
+            })
+            .max()
+            .unwrap_or(0);
+
+        ans.resize(max_coreness + 1, Vec::new());
+
+        for node in &self.nodes {
+            if let Some(id) = node.id() {
+                let k = if node.coreness() < usize::MAX {
+                    node.coreness()
+                } else {
+                    0
+                };
+                ans[k].push(id);
+            }
+        }
+
+        while let Some(last) = ans.last() {
+            if last.is_empty() {
+                ans.pop();
+            } else {
+                break;
+            }
+        }
+
+        for core in &mut ans {
+            core.sort();
+        }
+
+        ans
     }
 
     pub fn run_full_coreness(&mut self) {
@@ -162,42 +217,65 @@ where
     }
 
     pub fn run_new_coreness(&mut self) {
+        // println!("Nuova run!");
         for node in &mut self.nodes {
-            if node.has_new_neighbors() {
-                if node.coreness() == usize::MAX {
-                    let deg = node.degree();
-                    if deg > 0 {
-                        node.set_coreness(deg);
-                    } else {
-                        node.set_changed(false);
-                        continue; // Skip this node if it is isolated
-                    }
+            //if node.has_new_neighbors() {
+            if node.coreness() == usize::MAX {
+                let deg = node.degree();
+                if deg > 0 {
+                    node.set_coreness(deg);
+                } else {
+                    node.set_changed(false);
+                    continue; // Skip this node if it is isolated
                 }
-            } else if node.degree() == 0 {
+            }
+            /* } else */
+            if node.degree() == 0 {
                 node.set_coreness(usize::MAX);
                 node.set_changed(false);
                 continue;
+            }
+
+            if node.has_lost_neighbors() {
+                let t = node.compute_coreness();
+                if t < node.coreness() {
+                    node.set_coreness(t);
+                    node.set_changed(true);
+                }
             }
         }
 
         //println!("Inizio chiamata"); // Va in loop al primo while???
 
         let mut go_on = true;
+        let mut dry_run_ping = false;
         while go_on {
             // print!("Loop? ");
             // Qui raccolgo i primi messaggi di ciascun nodo
             for i in 0..self.nodes.len() {
                 let node = &mut self.nodes[i];
                 if node.has_changed() {
+                    // if i == 6765 || i == 3333 {
+                    //     println!(
+                    //         "{i} è changed perché changed={}, newneighs = {:?}",
+                    //         node.has_changed_backup(),
+                    //         node.has_new_neighbors()
+                    //     );
+                    // }
+                    //     println!("Paused at node 145. Press Enter to continue...");
+                    //     let mut buf = String::new();
+                    //     std::io::stdin().read_line(&mut buf).unwrap();
+                    // }
                     if let Some(msg) = node.send_coreness() {
                         let node_index = i;
                         if msg.1.is_empty() {
+                            // println!("Mai?");
                             // Standard broadcast message
                             self.msg_mgr.take_broadcast_message(Some(Message::new(
                                 node_index, None, msg.0,
                             )));
                         } else {
-                            for &recipient in msg.1 {
+                            for recipient in msg.1 {
                                 self.msg_mgr.take_point_to_point_message(Some(Message::new(
                                     node_index,
                                     Some(recipient.into()),
@@ -211,8 +289,18 @@ where
             }
 
             while let Some(msg) = self.msg_mgr.get_next_single_message() {
-                self.nodes[msg.to().unwrap()]
-                    .receive_degree_update(msg.from().into(), msg.content() as usize);
+                if msg.content() < 0 {
+                    self.nodes[msg.to().unwrap()]
+                        .receive_coreness_update(msg.from().into(), -msg.content() as usize);
+                } else {
+                    if !self.nodes[msg.to().unwrap()].receive_degree_update(
+                        msg.from().into(),
+                        msg.content() as usize,
+                        dry_run_ping,
+                    ) {
+                        self.nodes[msg.to().unwrap()].clear_new_neighbors();
+                    }
+                }
             }
 
             while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
@@ -224,19 +312,31 @@ where
                 }
             }
 
-            go_on = self.nodes.iter().any(|n| {
-                if n.has_changed() {
-                    // println!("{:?} ha changed", n.id().unwrap());
-                    // println!("{}", n);
-                    return true;
-                }
-                false
-            });
+            // Precompute coreness of each node to avoid mutable and immutable borrow conflicts
+            if !dry_run_ping {
+                // let corenesses: Vec<usize> = self.nodes.iter().map(|n| n.coreness()).collect();
+                self.nodes.iter_mut().for_each(|n| {
+                    n.check_if_missing_ping();
+                });
+                //                    .collect();
+                // for (i, pings) in pings_list.into_iter().enumerate() {
+                //     if !pings.is_empty() {
+                //         for ping in pings {
+                //             self.nodes[i].receive_coreness_update(ping, corenesses[ping.into()]);
+                //             self.msg_mgr.increase_single_counter();
+                //         }
+                //     }
+                // }
+            }
+
+            dry_run_ping = true;
+
+            go_on = self.nodes.iter().any(|n| n.has_changed());
         }
     }
 }
 
-impl<'a, T> fmt::Display for TemporalGraph<'a, T>
+impl<T> fmt::Display for TemporalGraph<'_, T>
 where
     T: Copy + Into<usize> + Hash + Eq + Default + Ord + Debug + From<usize> + std::fmt::Display,
 {
