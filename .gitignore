@@ -7,6 +7,17 @@
 Icon
 
 # Rust/Cargo
-/target/
+target/
 /**/target/
 **/*.rs.bk    # rustfmt backup files
+
+# Visual Studio Code
+.vscode/    
+
+results/
+
+run_experiments.sh
+
+graph_temp.txt
+
+.venv/

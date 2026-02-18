@@ -35,6 +35,7 @@ pub struct MessageManager {
     single_msgs: Vec<Message>,
     total_broadcast_messages: usize,
     total_point_messages: usize,
+    broadcast_counter_per_iter: Vec<usize>,
 }
 
 impl MessageManager {
@@ -44,8 +45,17 @@ impl MessageManager {
             total_point_messages: 0,
             broadcast_msgs: vec![],
             single_msgs: vec![],
+            broadcast_counter_per_iter: vec![],
         }
     }
+
+    // pub fn new_run(&mut self) {
+    //     self.broadcast_counter_per_iter.clear();
+    // }
+
+    // pub fn next_iter(&mut self) {
+    //     self.broadcast_counter_per_iter.push(0);
+    // }
 
     pub fn take_broadcast_message(&mut self, message: Option<Message>) {
         if message.is_none() {
@@ -55,6 +65,10 @@ impl MessageManager {
         self.broadcast_msgs.push(message.unwrap());
 
         self.total_broadcast_messages += 1;
+
+        if let Some(last) = self.broadcast_counter_per_iter.last_mut() {
+            *last += 1;
+        }
     }
 
     pub fn take_point_to_point_message(&mut self, message: Option<Message>) {
@@ -79,7 +93,7 @@ impl MessageManager {
         self.single_msgs.pop()
     }
 
-    pub fn total_messages(&self) -> usize {
+    pub const fn total_messages(&self) -> usize {
         self.total_broadcast_messages + self.total_point_messages
     }
 
@@ -93,5 +107,9 @@ impl MessageManager {
 
     pub fn increase_single_counter(&mut self) {
         self.total_point_messages += 1;
+    }
+
+    pub fn get_total_msg_per_iter(&self) -> Vec<usize> {
+        self.broadcast_counter_per_iter.clone()
     }
 }

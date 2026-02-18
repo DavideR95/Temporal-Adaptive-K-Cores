@@ -35,6 +35,7 @@ where
     coreness: usize,           // My coreness
     selected_update: HashSet<T>,
     paused: bool,
+    active: bool,
 }
 
 impl<T> TemporalNode<T>
@@ -42,16 +43,17 @@ where
     T: Copy + Into<usize> + Hash + Eq + Default + std::cmp::Ord + Debug + std::fmt::Display,
 {
     /// Creates an empty node (no id, no neighbors).
-    pub fn new(function: fn(&BitVec) -> bool, timestamp: usize) -> Self {
+    pub fn new(function: fn(&BitVec) -> bool, timestamp: usize, msize: usize) -> Self {
         Self {
             aggr: function,
             time: timestamp,
+            memory_size: msize,
             ..Default::default()
         }
     }
 
     /// Creates a node with the given id.
-    pub fn with_id(id: T, function: fn(&BitVec) -> bool) -> Self {
+    pub fn with_id(id: T, function: fn(&BitVec) -> bool, msize: usize) -> Self {
         Self {
             id: Some(id),
             neighbors: HashMap::new(),
@@ -59,12 +61,13 @@ where
             estimate: HashMap::new(),
             aggr: function,
             time: 0,
-            memory_size: 5,
+            memory_size: msize,
             new_neighbors: vec![],
             lost_neighbor: false,
             coreness: usize::MAX,
             selected_update: HashSet::new(),
             paused: false,
+            active: false,
         }
     }
 
@@ -86,6 +89,14 @@ where
     /// Return the id as a usize, if present.
     pub fn id_index(&self) -> Option<usize> {
         self.id.map(|x| x.into())
+    }
+
+    pub fn activated(&self) -> bool {
+        self.active
+    }
+
+    pub fn deactivate(&mut self) {
+        self.active = false;
     }
 
     /// Return the current coreness estimate of this node
@@ -241,6 +252,7 @@ where
         self.changed = false;
         self.new_neighbors.clear();
         self.lost_neighbor = false;
+        self.active = true;
 
         Some(self.coreness as i32)
     }
@@ -280,6 +292,8 @@ where
         if NODES_TO_CHECK.contains(&self.id.unwrap().into()) {
             print!("Sono il nodo {} e ", self.id.unwrap());
         }
+
+        self.active = true;
 
         // un aggionrmaento normale, non punto punto
         if !self.new_neighbors.is_empty()
@@ -432,6 +446,7 @@ where
     }
 
     pub fn check_if_missing_ping(&mut self) -> Vec<T> {
+        //return vec![];
         if self.id.is_none() {
             return vec![];
         }
@@ -551,6 +566,7 @@ where
             coreness: usize::MAX,
             selected_update: HashSet::new(),
             paused: false,
+            active: false,
         }
     }
 }

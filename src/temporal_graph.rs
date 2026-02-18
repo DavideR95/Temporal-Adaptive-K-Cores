@@ -6,9 +6,12 @@ use bitvec::prelude::*;
 use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::sync::atomic::AtomicBool;
+
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
-pub struct TemporalGraph<'a, T>
+pub struct TemporalGraph<T>
 where
     T: Copy
         + Into<usize>
@@ -22,10 +25,11 @@ where
 {
     nodes: Vec<TemporalNode<T>>,
     aggr: fn(&BitVec) -> bool,
-    msg_mgr: &'a mut MessageManager,
+    msg_mgr: MessageManager,
+    memsize: usize,
 }
 
-impl<'a, T> TemporalGraph<'a, T>
+impl<'a, T> TemporalGraph<T>
 where
     T: Copy
         + Into<usize>
@@ -38,11 +42,12 @@ where
         + std::fmt::Display,
 {
     /// Creates an empty TemporalGraph.
-    pub fn new(func: fn(&BitVec) -> bool, msgmgr: &'a mut MessageManager) -> Self {
+    pub fn new(func: fn(&BitVec) -> bool, msize: usize) -> Self {
         TemporalGraph {
             nodes: Vec::new(),
             aggr: func,
-            msg_mgr: msgmgr,
+            memsize: msize,
+            msg_mgr: MessageManager::new(),
         }
     }
 
@@ -57,12 +62,14 @@ where
 
             // Ensure the nodes exist in the graph
             if u_index >= self.nodes.len() {
-                self.nodes
-                    .resize_with(u_index + 1, || TemporalNode::new(self.aggr, timestamp));
+                self.nodes.resize_with(u_index + 1, || {
+                    TemporalNode::new(self.aggr, timestamp, self.memsize)
+                });
             }
             if v_index >= self.nodes.len() {
-                self.nodes
-                    .resize_with(v_index + 1, || TemporalNode::new(self.aggr, timestamp));
+                self.nodes.resize_with(v_index + 1, || {
+                    TemporalNode::new(self.aggr, timestamp, self.memsize)
+                });
             }
 
             self.nodes[u_index].set_id(u);
@@ -71,6 +78,10 @@ where
             // Add the edge to both nodes
             self.nodes[u_index].add_neighbor_latest_timestamp(v);
             self.nodes[v_index].add_neighbor_latest_timestamp(u);
+
+            if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
         }
         for node in &mut self.nodes {
             node.finalize_update();
@@ -172,7 +183,7 @@ where
         ans
     }
 
-    pub fn run_full_coreness(&mut self) {
+    pub fn run_full_coreness(&mut self) -> (usize, usize) {
         for node in &mut self.nodes {
             node.set_coreness(usize::MAX);
             node.clear_estimate();
@@ -187,9 +198,12 @@ where
 
         // println!("Inizio chiamata"); // Va in loop al primo while???
 
+        let mut iterations = 0;
+
         let mut go_on = true;
         while go_on {
-            // print!("Loop? ");
+            iterations += 1;
+            // println!("Loop? ");
             for node in &mut self.nodes {
                 if node.has_changed_backup() {
                     if let Some(cness) = node.send_coreness_backup() {
@@ -199,24 +213,53 @@ where
                             cness,
                         )));
                     }
-                    //println!("Il nodo cambiato è: {:?}", node);
+                    // println!("Il nodo cambiato è: {:?}", node.id().unwrap());
+                }
+                if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
                 }
             }
 
+            // println!(
+            //     "Messaggi totali sono: {}",
+            //     self.msg_mgr.total_broadcast_messages()
+            // );
+            // let mut i = 0;
+
             while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
+                if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let neighbors = self.nodes[msg.from()].get_neighbors();
+                // println!("Sono dentro i messaggi!");
+                // i += 1;
                 for &neigh in &neighbors {
                     assert_ne!(msg.from(), neigh.into());
+                    if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     self.nodes[neigh.into()]
                         .receive_coreness_update_backup(msg.from().into(), msg.content() as usize); // Implementare questo
                 }
+                // println!("Fatto {i}/{}", self.msg_mgr.total_broadcast_messages());
             }
+
+            // println!("finito");
 
             go_on = self.nodes.iter().any(|n| n.has_changed_backup());
         }
+        let mut activated_nodes = 0;
+        self.nodes.iter_mut().for_each(|v| {
+            if v.activated() {
+                activated_nodes += 1;
+                v.deactivate();
+            }
+        });
+
+        (iterations, activated_nodes)
     }
 
-    pub fn run_new_coreness(&mut self) {
+    pub fn run_new_coreness(&mut self) -> (usize, usize, Vec<usize>) {
         // println!("Nuova run!");
         for node in &mut self.nodes {
             //if node.has_new_neighbors() {
@@ -243,13 +286,28 @@ where
                     node.set_changed(true);
                 }
             }
+            if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
         }
 
         //println!("Inizio chiamata"); // Va in loop al primo while???
 
+        // STATISTICS
+        let mut iterations: usize = 0;
+
         let mut go_on = true;
         let mut dry_run_ping = false;
+        let mut nodes_that_changed: Vec<usize> = vec![];
+        // self.msg_mgr.new_run();
+
         while go_on {
+            if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            nodes_that_changed.push(0);
+            iterations += 1;
+            // self.msg_mgr.next_iter();
             // print!("Loop? ");
             // Qui raccolgo i primi messaggi di ciascun nodo
             for i in 0..self.nodes.len() {
@@ -289,6 +347,9 @@ where
             }
 
             while let Some(msg) = self.msg_mgr.get_next_single_message() {
+                if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 if msg.content() < 0 {
                     self.nodes[msg.to().unwrap()]
                         .receive_coreness_update(msg.from().into(), -msg.content() as usize);
@@ -304,6 +365,9 @@ where
             }
 
             while let Some(msg) = self.msg_mgr.get_next_broadcast_message() {
+                if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let neighbors = self.nodes[msg.from()].get_neighbors();
                 for &neigh in &neighbors {
                     assert_ne!(msg.from(), neigh.into());
@@ -312,7 +376,6 @@ where
                 }
             }
 
-            // Precompute coreness of each node to avoid mutable and immutable borrow conflicts
             if !dry_run_ping {
                 // let corenesses: Vec<usize> = self.nodes.iter().map(|n| n.coreness()).collect();
                 self.nodes.iter_mut().for_each(|n| {
@@ -332,11 +395,34 @@ where
             dry_run_ping = true;
 
             go_on = self.nodes.iter().any(|n| n.has_changed());
+
+            self.nodes.iter().for_each(|n| {
+                if n.has_changed() {
+                    *nodes_that_changed.last_mut().unwrap() += 1;
+                }
+            });
+            if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
         }
+
+        let mut activated_nodes = 0;
+        self.nodes.iter_mut().for_each(|v| {
+            if v.activated() {
+                activated_nodes += 1;
+                v.deactivate();
+            }
+        });
+
+        (iterations, activated_nodes, nodes_that_changed)
+    }
+
+    pub fn get_message_manager(&self) -> &MessageManager {
+        &self.msg_mgr
     }
 }
 
-impl<T> fmt::Display for TemporalGraph<'_, T>
+impl<T> fmt::Display for TemporalGraph<T>
 where
     T: Copy + Into<usize> + Hash + Eq + Default + Ord + Debug + From<usize> + std::fmt::Display,
 {
