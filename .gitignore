@@ -21,3 +21,5 @@ run_experiments.sh
 graph_temp.txt
 
 .venv/
+
+.*
