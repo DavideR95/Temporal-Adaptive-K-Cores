@@ -27,7 +27,6 @@ mod temporal_node;
 #[cfg(test)]
 mod tests;
 
-
 use crate::temporal_graph::INTERRUPTED;
 use crate::temporal_node::Window;
 
@@ -146,34 +145,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Function: {func_name}, memory: {memory_size}.");
 
-    let mut temporal_graph: temporal_graph::TemporalGraph<usize> =
-        temporal_graph::TemporalGraph::new(aggr_f, memory_size);
+    // Two graphs, run in lockstep over the same snapshot stream: the Montresor baseline,
+    // which recomputes from scratch and is treated as ground truth, and the exact method,
+    // which reuses the previous snapshot's answer. `main` asserts they agree node by node.
     let mut temporal_graph_backup: temporal_graph::TemporalGraph<usize> =
         temporal_graph::TemporalGraph::new(aggr_f, memory_size);
     let mut temporal_graph_exact: temporal_graph::TemporalGraph<usize> =
         temporal_graph::TemporalGraph::new(aggr_f, memory_size);
-    // Only the exact instance keeps saturated neighbors' values across resets. The other
-    // two must stay bit-for-bit as they were, and leaving the flag off is what guarantees
-    // it: with `pinning` false not one call site behaves differently.
-    //
-    // Both dials are read from the environment rather than from a positional argument,
-    // because the CSV filename is built from argument positions and adding one there would
-    // silently split a sweep across two sets of files.
-    let pinning = std::env::var("KCORE_PINNING").unwrap_or_else(|_| "1".into()) != "0";
-    if pinning {
-        temporal_graph_exact.enable_pinning();
-    }
-    let absorb = std::env::var("KCORE_ABSORB").unwrap_or_else(|_| "shell".into());
-    let absorb_rule = match absorb.as_str() {
-        "canrise" => temporal_node::AbsorbRule::CanRise,
-        "shell" => temporal_node::AbsorbRule::Shell,
-        "local" => temporal_node::AbsorbRule::Local,
-        other => panic!("KCORE_ABSORB must be `shell`, `canrise` or `local`, got `{other}`"),
-    };
-    // After `enable_pinning`, deliberately: `local` runs no flood and no tightening pass, so
-    // it turns pinning back off rather than paying for pins nothing can ever redeem.
-    temporal_graph_exact.set_absorb_rule(absorb_rule);
-    println!("Exact method: absorb={absorb}, pinning={pinning}.");
 
     let mut min_timestamp = triples[0].2;
     let mut i: usize = 0;
@@ -204,36 +182,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Done ({} snapshots).", buckets.len());
 
-    let mut mism: usize = 0;
     let mut total_calcs: usize = 0;
-    let mut wrong_nodes_per_iter = vec![];
-    // Direction and size of the heuristic's error, not just its rate.
-    let mut heur_under = 0usize;
-    let mut heur_over = 0usize;
-    let mut heur_gap_max = 0usize;
-    let mut heur_gap_sum = 0usize;
-    let mut heur_over_max = 0usize;
-    // The free local certificate: nodes not at a fixed point of their own h-index.
-    let mut witnesses = 0usize;
-    let mut wrong_and_witness = 0usize;
     let mut actual_nodes_per_iter = vec![];
-    let mut activated_nodes = vec![];
-    let mut iterations = vec![];
     let mut activated_nodes_backup = vec![];
     let mut iterations_backup = vec![];
-    let mut messages_per_iter = vec![];
     let mut messages_per_iter_backup = vec![];
-    let mut pings_per_iter = vec![];
-    let mut convergence_per_run: Vec<Vec<usize>> = vec![];
 
-    // Running cumulative tallies, kept so each snapshot's figure can be taken as a
-    // difference of totals. They must not be derived from the last element of the
-    // per-snapshot vectors, which holds a difference and not a total.
-    let mut seen_msgs_new: usize = 0;
+    // Running cumulative tally, kept so each snapshot's figure can be taken as a
+    // difference of totals. It must not be derived from the last element of the
+    // per-snapshot vector, which holds a difference and not a total.
     let mut seen_msgs_old: usize = 0;
-    let mut seen_pings: usize = 0;
 
-    // Exact method. Kept in vectors of the same shape as the other two so the CSV
+    // Exact method. Kept in vectors of the same shape as the baseline's so the CSV
     // rows line up; `mism_exact` is expected to stay at zero, and any run where it
     // does not is a bug rather than a result.
     let mut mism_exact: usize = 0;
@@ -248,8 +208,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut activated_nodes_exact = vec![];
     let mut messages_per_iter_exact = vec![];
     let mut wrong_nodes_exact_per_iter = vec![];
+    // Nodes that reset themselves this snapshot, i.e. the can-rise population.
     let mut region_size_per_iter = vec![];
-    let mut growth_rounds_per_iter = vec![];
     // Diagnostics only, nothing reads these back. `risen`/`fallen` count the nodes the
     // *baseline* moved this snapshot, which is the floor no reset region can go below:
     // a region much larger than `risen` is being dragged in by something other than a
@@ -265,10 +225,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut completed: usize = 0;
 
     for (i, bucket) in buckets.iter().enumerate() {
-        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        temporal_graph.new_snapshot(bucket, i + 1);
         if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
@@ -290,25 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         activated_nodes_backup.push(actv_nodes_backup);
         iterations_backup.push(iters_backup);
 
-        let (iters, actv_nodes, convergence) = temporal_graph.run_new_coreness();
-        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let total_msgs_new = temporal_graph.get_message_manager().total_messages();
-        messages_per_iter.push(total_msgs_new - seen_msgs_new);
-        seen_msgs_new = total_msgs_new;
-
-        let total_pings = temporal_graph.get_message_manager().total_point_messages();
-        pings_per_iter.push(total_pings - seen_pings);
-        seen_pings = total_pings;
-
-        convergence_per_run.push(convergence);
-
-        activated_nodes.push(actv_nodes);
-        iterations.push(iters);
-
-        let (iters_exact, actv_nodes_exact, region_size, growth_rounds) =
-            temporal_graph_exact.run_exact_coreness();
+        let (iters_exact, actv_nodes_exact, region_size) = temporal_graph_exact.run_local_reset();
         if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
@@ -318,47 +256,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         activated_nodes_exact.push(actv_nodes_exact);
         iterations_exact.push(iters_exact);
         region_size_per_iter.push(region_size);
-        growth_rounds_per_iter.push(growth_rounds);
 
-        let old_mism = mism;
         let old_mism_exact = mism_exact;
 
         // Score the adaptive method against the baseline, node by node. Both graphs
         // saw the same snapshots, so they must agree on which nodes exist.
-        for v in 0..temporal_graph.get_n() {
+        for v in 0..temporal_graph_backup.get_n() {
             if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
             if temporal_graph_backup.get_node(v).id().is_some() {
-                assert!(temporal_graph.get_node(v).id().is_some());
-
-                if temporal_graph_backup.get_node(v).coreness()
-                    != temporal_graph.get_node(v).coreness()
-                {
-                    mism += 1;
-                    // Which way, and by how much. A method that is only ever *below* the
-                    // truth reports a certified lower bound on every coreness, which is a
-                    // far stronger thing to be able to say than an error rate.
-                    let truth = temporal_graph_backup.get_node(v).coreness();
-                    let got = temporal_graph.get_node(v).coreness();
-                    // Does this node *know* it might be wrong? The witness condition is
-                    // purely local and costs no messages: a node whose own h-index over
-                    // what it believes about its neighbors differs from what it claims is
-                    // not at a fixed point, and the only fixed point is the truth.
-                    if temporal_graph.get_node(v).compute_coreness()
-                        != temporal_graph.get_node(v).coreness()
-                    {
-                        wrong_and_witness += 1;
-                    }
-                    if got < truth {
-                        heur_under += 1;
-                        heur_gap_max = heur_gap_max.max(truth - got);
-                        heur_gap_sum += truth - got;
-                    } else {
-                        heur_over += 1;
-                        heur_over_max = heur_over_max.max(got - truth);
-                    }
-                }
                 assert!(temporal_graph_exact.get_node(v).id().is_some());
                 if temporal_graph_backup.get_node(v).coreness()
                     != temporal_graph_exact.get_node(v).coreness()
@@ -395,11 +302,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                if temporal_graph.get_node(v).compute_coreness()
-                    != temporal_graph.get_node(v).coreness()
-                {
-                    witnesses += 1;
-                }
                 total_calcs += 1;
             }
         }
@@ -431,19 +333,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Each new adjacency is recorded at both of its endpoints.
         arrivals_per_iter.push(arrivals / 2);
 
-        wrong_nodes_per_iter.push(mism - old_mism);
         wrong_nodes_exact_per_iter.push(mism_exact - old_mism_exact);
-        actual_nodes_per_iter.push(temporal_graph.get_actual_number_of_nodes());
-        assert_eq!(
-            *(actual_nodes_per_iter.last().unwrap()),
-            temporal_graph_backup.get_actual_number_of_nodes()
-        );
+        actual_nodes_per_iter.push(temporal_graph_backup.get_actual_number_of_nodes());
         assert_eq!(
             *(actual_nodes_per_iter.last().unwrap()),
             temporal_graph_exact.get_actual_number_of_nodes()
         );
 
-        // Last statement of the body on purpose. The loop has nine early `break`s, so on an
+        // Last statement of the body on purpose. The loop has several early `break`s, so on an
         // interrupt the per-snapshot vectors are left ragged — some hold `i + 1` entries and
         // others `i`. This counts the snapshots that made it all the way through, and is the
         // only safe row count for a partial CSV.
@@ -453,60 +350,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().flush()?;
     }
 
-    // TODO: aperto — new neighbor che si fa?
-    // Togliere inizializzazione da new_coreness
-    // Lost neigh? ecc ecc
-
-    let message_manager = temporal_graph.get_message_manager();
     let message_manager_backup = temporal_graph_backup.get_message_manager();
     let message_manager_exact = temporal_graph_exact.get_message_manager();
 
-    println!(
-        "Mismatches: {} over {} total ({:.2}%)",
-        mism.to_string()
-            .as_bytes()
-            .rchunks(3)
-            .rev()
-            .map(std::str::from_utf8)
-            .collect::<Result<Vec<&str>, _>>()
-            .unwrap()
-            .join("."),
-        total_calcs
-            .to_string()
-            .as_bytes()
-            .rchunks(3)
-            .rev()
-            .map(std::str::from_utf8)
-            .collect::<Result<Vec<&str>, _>>()
-            .unwrap()
-            .join("."),
-        mism as f64 / total_calcs as f64 * 100.
-    );
-    println!(
-        "Messaggi totali nuovo metodo: {} (of which {} ({:.2} %) point-to-point)",
-        message_manager
-            .total_messages()
-            .to_string()
-            .as_bytes()
-            .rchunks(3)
-            .rev()
-            .map(std::str::from_utf8)
-            .collect::<Result<Vec<&str>, _>>()
-            .unwrap()
-            .join("."),
-        message_manager
-            .total_point_messages()
-            .to_string()
-            .as_bytes()
-            .rchunks(3)
-            .rev()
-            .map(std::str::from_utf8)
-            .collect::<Result<Vec<&str>, _>>()
-            .unwrap()
-            .join("."),
-        message_manager.total_point_messages() as f64 / message_manager.total_messages() as f64
-            * 100.
-    );
     println!(
         "Messaggi totali Montresor: {}",
         message_manager_backup
@@ -520,59 +366,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap()
             .join(".")
     );
-    println!(
-        "Risparmiato il {:.2} % di messaggi.",
-        100. - (message_manager.total_messages() as f64
-            / message_manager_backup.total_messages() as f64
-            * 100.)
-    );
-    let avg_wrong: f64 = if wrong_nodes_per_iter.is_empty() {
-        0.0
-    } else {
-        wrong_nodes_per_iter.iter().sum::<usize>() as f64 / wrong_nodes_per_iter.len() as f64
-    };
-    println!("Nodi sbagliati mediamente per iterazione: {:.2}", avg_wrong);
-    println!(
-        "Heuristic error direction: {heur_under} under-estimates (max gap {heur_gap_max}, \
-         mean gap {:.2}) and {heur_over} over-estimates (max {heur_over_max}).",
-        if heur_under > 0 {
-            heur_gap_sum as f64 / heur_under as f64
-        } else {
-            0.0
-        }
-    );
-    println!(
-        "Local certificate: {witnesses} witnesses flagged, {wrong_and_witness} of {mism} \
-         wrong nodes were flagged (recall {:.1}%, precision {:.1}%).",
-        if mism > 0 {
-            wrong_and_witness as f64 / mism as f64 * 100.0
-        } else {
-            0.0
-        },
-        if witnesses > 0 {
-            wrong_and_witness as f64 / witnesses as f64 * 100.0
-        } else {
-            0.0
-        }
-    );
-
-    let avg_activated_nodes: f64 = if activated_nodes.is_empty() {
-        0.0
-    } else {
-        activated_nodes.iter().sum::<usize>() as f64 / activated_nodes.len() as f64
-    };
-    println!(
-        "Average activated nodes (new method): {:.2}",
-        avg_activated_nodes
-    );
-
-    let avg_iterations: f64 = if iterations.is_empty() {
-        0.0
-    } else {
-        iterations.iter().sum::<usize>() as f64 / iterations.len() as f64
-    };
-    println!("Average iterations (new method): {:.2}", avg_iterations);
-    println!("Iters: {:?}", iterations);
 
     let avg_activated_nodes_backup: f64 = if activated_nodes_backup.is_empty() {
         0.0
@@ -627,10 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         region_size_per_iter.iter().sum::<usize>() as f64 / region_size_per_iter.len() as f64
     };
-    println!(
-        "Average reset region: {:.2} nodes; growth rounds per snapshot: {:?}",
-        avg_region, growth_rounds_per_iter
-    );
+    println!("Average reset region: {:.2} nodes.", avg_region);
     let mean = |v: &Vec<usize>| -> f64 {
         if v.is_empty() {
             0.0
@@ -650,26 +440,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0.0
         }
     );
-    let (tok, grow, tight) = temporal_graph_exact.exact_cost();
+    let (announce, descent) = temporal_graph_exact.exact_cost();
     println!(
-        "Exact messages by phase: {tok} tokens + {grow} growth descents + {tight} tightening \
-         (= {}).",
-        tok + grow + tight
-    );
-    let (first_flood, triggers, seeds, stuck) = temporal_graph_exact.exact_region();
-    let snaps = iterations_exact.len().max(1) as f64;
-    println!(
-        "Region provenance per snapshot: {:.1} from the first flood, then {:.1} growth \
-         triggers pushing {:.1} seeds; {:.1} region nodes could not rise at all.",
-        first_flood as f64 / snaps,
-        triggers as f64 / snaps,
-        seeds as f64 / snaps,
-        stuck as f64 / snaps
-    );
-    println!(
-        "Pinning: {} boundary announcements skipped ({:.1} per snapshot).",
-        temporal_graph_exact.pins_saved(),
-        temporal_graph_exact.pins_saved() as f64 / snaps
+        "Exact messages by phase: {announce} announcements + {descent} descent (= {}).",
+        announce + descent
     );
     println!("Risen per iter: {risen_per_iter:?}");
     println!("Fallen per iter: {fallen_per_iter:?}");
@@ -684,21 +458,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!();
 
-    println!("Errori per iter: {:?}", wrong_nodes_per_iter);
+    println!("Errori per iter (exact): {:?}", wrong_nodes_exact_per_iter);
     println!("Actual nodes per iter {:?}", actual_nodes_per_iter);
-
-    print!("Error rates per iteration (%): ");
-    for (wrong, actual) in wrong_nodes_per_iter
-        .iter()
-        .zip(actual_nodes_per_iter.iter())
-    {
-        if *actual == 0 {
-            print!("0.00% ");
-        } else {
-            print!("{:.2}% ", *wrong as f64 / *actual as f64 * 100.0);
-        }
-    }
-    println!();
 
     // A run that trips the alarm used to print its statistics and then throw the CSV away.
     // It now writes the snapshots it did finish, marked `_partial` in the filename so the
@@ -711,7 +472,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    println!("msg per iter: {:?}", messages_per_iter);
+    println!("msg per iter (exact): {:?}", messages_per_iter_exact);
 
     // The per-snapshot figures are differences of running totals, so they must add
     // back up to the totals. Only meaningful on a run that was not interrupted: on a
@@ -719,19 +480,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // landed, which by construction contributed no row.
     if !interrupted {
         assert_eq!(
-            messages_per_iter.iter().sum::<usize>(),
-            message_manager.total_messages(),
-            "per-snapshot message counts do not sum to the total for the new method"
-        );
-        assert_eq!(
             messages_per_iter_backup.iter().sum::<usize>(),
             message_manager_backup.total_messages(),
             "per-snapshot message counts do not sum to the total for Montresor"
-        );
-        assert_eq!(
-            pings_per_iter.iter().sum::<usize>(),
-            message_manager.total_point_messages(),
-            "per-snapshot ping counts do not sum to the total"
         );
         assert_eq!(
             messages_per_iter_exact.iter().sum::<usize>(),
@@ -783,37 +534,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let results_file = File::create(&results_path);
 
-    // TODO: total_msg_new/total_msg_old are grand totals, so the same value is
-    // repeated on every row instead of the per-snapshot figure (blocked by a
-    // mutable borrow at the time). Same for total_errors and total_edges.
-    // lower_bound and isolated are placeholders, always written as 0.
+    // `total_msg_*`, `total_errors_exact` and `total_edges` are run-wide totals, so the same
+    // value is repeated on every row rather than the per-snapshot figure; the per-snapshot
+    // equivalents are the `*_per_iter` columns. Every column here is a plain number, so a
+    // naive split on commas parses this file — the old quoted, bracketed `convergence_speed`
+    // list that forced a real CSV parser belonged to a method this build no longer contains.
     let header = [
         "nodes",
         "edges",
         "similarity_with_previous",
-        "iters_new",
-        "iters_old",
-        "total_msg_new",
-        "total_msg_old",
-        "pings",
-        "activated_new",
-        "activated_old",
-        "msg_per_iter_new",
-        "msg_per_iter_old",
-        "total_errors",
-        "errors_per_iter",
-        "lower_bound",
-        "isolated",
-        "total_edges",
-        "convergence_speed",
-        // Exact method. Appended at the end on purpose: positional parsers written
-        // against older CSVs keep working.
         "iters_exact",
+        "iters_old",
         "total_msg_exact",
+        "total_msg_old",
+        "activated_exact",
+        "activated_old",
         "msg_per_iter_exact",
+        "msg_per_iter_old",
+        "total_errors_exact",
         "errors_exact_per_iter",
+        "total_edges",
         "region_size",
-        "growth_rounds",
     ]
     .join(",");
 
@@ -822,40 +563,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for i in 0..completed {
             writeln!(
                 file,
-                "{},{},{:.4},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{},{},{},{},\"[{}]\",\
-                 {},{},{},{},{},{}",
+                "{},{},{:.4},{},{},{},{},{},{},{},{},{},{},{},{}",
                 actual_nodes_per_iter.get(i).unwrap_or(&0),
                 buckets[i].len(),
                 similarities.get(i).unwrap_or(&0.0),
-                iterations.get(i).unwrap_or(&0),
+                iterations_exact.get(i).unwrap_or(&0),
                 iterations_backup.get(i).unwrap_or(&0),
                 // The running tallies, not `total_messages()`. Identical on a complete run
                 // — the tally after the last snapshot *is* the total — but on a partial one
                 // the manager also holds the messages of the snapshot that was in flight
                 // when the alarm landed, which no row accounts for.
-                seen_msgs_new,
-                seen_msgs_old,
-                pings_per_iter[i],
-                activated_nodes.get(i).unwrap_or(&0),
-                activated_nodes_backup.get(i).unwrap_or(&0),
-                messages_per_iter.get(i).unwrap_or(&0),
-                messages_per_iter_backup.get(i).unwrap_or(&0),
-                wrong_nodes_per_iter.iter().sum::<usize>(),
-                wrong_nodes_per_iter.get(i).unwrap_or(&0),
-                0,
-                0,
-                buckets[..completed].iter().map(|b| b.len()).sum::<usize>(),
-                convergence_per_run[i]
-                    .iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(","),
-                iterations_exact.get(i).unwrap_or(&0),
                 seen_msgs_exact,
+                seen_msgs_old,
+                activated_nodes_exact.get(i).unwrap_or(&0),
+                activated_nodes_backup.get(i).unwrap_or(&0),
                 messages_per_iter_exact.get(i).unwrap_or(&0),
+                messages_per_iter_backup.get(i).unwrap_or(&0),
+                mism_exact,
                 wrong_nodes_exact_per_iter.get(i).unwrap_or(&0),
+                buckets[..completed].iter().map(|b| b.len()).sum::<usize>(),
                 region_size_per_iter.get(i).unwrap_or(&0),
-                growth_rounds_per_iter.get(i).unwrap_or(&0),
             )?;
         }
         println!("Wrote {completed} rows to {results_path}");

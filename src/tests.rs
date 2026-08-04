@@ -18,7 +18,7 @@
 #![allow(dead_code)]
 
 use crate::temporal_graph::TemporalGraph;
-use crate::temporal_node::{AbsorbRule, Window};
+use crate::temporal_node::Window;
 
 // The same three aggregations `main.rs` selects between, as `fn` items so they can
 // be handed to `TemporalGraph::new`.
@@ -31,14 +31,6 @@ fn intersection_f(w: Window) -> bool {
 fn half_f(w: Window) -> bool {
     w.count_ones() >= w.len() / 2
 }
-
-/// The reset rules every exactness test runs through. All three must be exact: the rule is
-/// a cost dial, so a difference in the answer is a bug in one of them.
-///
-/// `Local` is not a third flood but the absence of one, so it exercises a different code
-/// path in `run_exact_coreness` rather than a different branch of the same one — which is
-/// precisely why it belongs in the same sweep.
-const EXACT_RULES: [AbsorbRule; 3] = [AbsorbRule::Shell, AbsorbRule::CanRise, AbsorbRule::Local];
 
 /// An aggregation predicate, as `TemporalGraph::new` takes it.
 type Aggr = fn(Window) -> bool;
@@ -149,17 +141,6 @@ fn coreness_vec(graph: &TemporalGraph<usize>) -> Vec<Option<usize>> {
     (0..graph.get_n()).map(|v| coreness_of(graph, v)).collect()
 }
 
-/// Which adaptive algorithm a stream is run through.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Method {
-    /// `run_new_coreness` — the original heuristic. Known to diverge.
-    Heuristic,
-    /// `run_exact_coreness` — must agree with the baseline everywhere, under whichever
-    /// absorb rule is named. Both are covered: a rule that is only exercised by the
-    /// shipped default is a rule the sweep says nothing about.
-    Exact(AbsorbRule),
-}
-
 /// Result of feeding one snapshot stream through the baseline, the peeling oracle,
 /// and one adaptive method.
 struct Trial {
@@ -167,16 +148,16 @@ struct Trial {
     baseline: Vec<Vec<Option<usize>>>,
     /// Per snapshot, per node: the peeling oracle's coreness.
     peeled: Vec<Vec<Option<usize>>>,
-    /// Per snapshot, per node: the adaptive method's coreness.
-    adaptive: Vec<Vec<Option<usize>>>,
+    /// Per snapshot, per node: the exact method's coreness.
+    exact: Vec<Vec<Option<usize>>>,
 }
 
 impl Trial {
-    /// Node ids where the adaptive method and the baseline disagree, per snapshot.
-    fn adaptive_mismatches(&self) -> Vec<Vec<usize>> {
+    /// Node ids where the exact method and the baseline disagree, per snapshot.
+    fn exact_mismatches(&self) -> Vec<Vec<usize>> {
         self.baseline
             .iter()
-            .zip(self.adaptive.iter())
+            .zip(self.exact.iter())
             .map(|(b, a)| {
                 (0..b.len().min(a.len()))
                     .filter(|&v| b[v].is_some() && b[v] != a[v])
@@ -201,7 +182,7 @@ impl Trial {
 }
 
 /// Feeds one snapshot stream through two independent graph instances — one running
-/// the baseline, one running `method` — exactly as `main.rs` does, and records
+/// the baseline, one running the exact method — exactly as `main.rs` does, and records
 /// every node's coreness after each snapshot.
 ///
 /// The peeling oracle is computed from the *baseline* graph's aggregated
@@ -211,40 +192,24 @@ fn run_stream(
     aggr: fn(Window) -> bool,
     memsize: usize,
     snapshots: &[Vec<(usize, usize)>],
-    method: Method,
 ) -> Trial {
     let mut baseline_graph: TemporalGraph<usize> = TemporalGraph::new(aggr, memsize);
-    let mut adaptive_graph: TemporalGraph<usize> = TemporalGraph::new(aggr, memsize);
-    // Must match what `main.rs` does to the exact instance, or the sweep silently
-    // verifies a configuration nobody runs. Pinning is the exact method's discipline and
-    // carries state across snapshots, which is exactly what a long random stream is here
-    // to attack.
-    if let Method::Exact(rule) = method {
-        adaptive_graph.enable_pinning();
-        adaptive_graph.set_absorb_rule(rule);
-    }
+    let mut exact_graph: TemporalGraph<usize> = TemporalGraph::new(aggr, memsize);
 
     let mut trial = Trial {
         baseline: vec![],
         peeled: vec![],
-        adaptive: vec![],
+        exact: vec![],
     };
 
     for (i, snapshot) in snapshots.iter().enumerate() {
         // `main.rs` passes i + 1: node construction seeds `time` from it, and it
         // has to agree with the number of `advance_time` calls already made.
         baseline_graph.new_snapshot(snapshot, i + 1);
-        adaptive_graph.new_snapshot(snapshot, i + 1);
+        exact_graph.new_snapshot(snapshot, i + 1);
 
         baseline_graph.run_full_coreness();
-        match method {
-            Method::Heuristic => {
-                adaptive_graph.run_new_coreness();
-            }
-            Method::Exact(_) => {
-                adaptive_graph.run_exact_coreness();
-            }
-        }
+        exact_graph.run_local_reset();
 
         let adj = adjacency(&baseline_graph);
         let peeled = brute_force_coreness(&adj);
@@ -254,7 +219,7 @@ fn run_stream(
                 .collect(),
         );
         trial.baseline.push(coreness_vec(&baseline_graph));
-        trial.adaptive.push(coreness_vec(&adaptive_graph));
+        trial.exact.push(coreness_vec(&exact_graph));
     }
 
     trial
@@ -358,7 +323,7 @@ fn baseline_matches_peeling_on_random_streams() {
                 let density_num = 1 + rng.below(6) as u64; // 1/8 .. 6/8
                 let snapshots = random_stream(&mut rng, n, snapshot_count, density_num, 8);
 
-                let trial = run_stream(aggr, memsize, &snapshots, Method::Heuristic);
+                let trial = run_stream(aggr, memsize, &snapshots);
                 for (i, wrong) in trial.baseline_mismatches().iter().enumerate() {
                     if !wrong.is_empty() {
                         failures.push(format!(
@@ -435,7 +400,7 @@ fn absorb_then_reset_stream() -> Vec<Vec<(usize, usize)>> {
 #[test]
 fn absorb_then_reset_baseline_is_correct() {
     let snapshots = absorb_then_reset_stream();
-    let trial = run_stream(union_f, 1, &snapshots, Method::Exact(AbsorbRule::CanRise));
+    let trial = run_stream(union_f, 1, &snapshots);
 
     assert!(
         trial.baseline_mismatches().iter().all(|w| w.is_empty()),
@@ -457,7 +422,7 @@ fn absorb_then_reset_baseline_is_correct() {
 #[test]
 fn k4_minus_edge_baseline_is_correct() {
     let snapshots = k4_minus_edge_stream();
-    let trial = run_stream(union_f, 5, &snapshots, Method::Heuristic);
+    let trial = run_stream(union_f, 5, &snapshots);
 
     assert!(
         trial.baseline_mismatches().iter().all(|w| w.is_empty()),
@@ -471,28 +436,9 @@ fn k4_minus_edge_baseline_is_correct() {
 }
 
 #[test]
-fn k4_minus_edge_heuristic_diverges() {
-    let snapshots = k4_minus_edge_stream();
-    let trial = run_stream(union_f, 5, &snapshots, Method::Heuristic);
-
-    let mismatches = trial.adaptive_mismatches();
-    println!(
-        "k4_minus_edge: baseline={:?} heuristic={:?} mismatches={:?}",
-        &trial.baseline[1][1..=4],
-        &trial.adaptive[1][1..=4],
-        mismatches
-    );
-    assert!(
-        !mismatches[1].is_empty(),
-        "expected the heuristic to under-report on snapshot 2, but it agreed: {:?}",
-        trial.adaptive[1]
-    );
-}
-
-#[test]
 fn fresh_triangle_baseline_is_correct() {
     let snapshots = fresh_triangle_stream();
-    let trial = run_stream(union_f, 5, &snapshots, Method::Heuristic);
+    let trial = run_stream(union_f, 5, &snapshots);
 
     assert!(
         trial.baseline_mismatches().iter().all(|w| w.is_empty()),
@@ -503,19 +449,6 @@ fn fresh_triangle_baseline_is_correct() {
         assert_eq!(trial.baseline[0][v], Some(1), "node {v} at snapshot 1");
         assert_eq!(trial.baseline[1][v], Some(2), "node {v} at snapshot 2");
     }
-}
-
-#[test]
-fn fresh_triangle_heuristic_result_is_recorded() {
-    let snapshots = fresh_triangle_stream();
-    let trial = run_stream(union_f, 5, &snapshots, Method::Heuristic);
-
-    println!(
-        "fresh_triangle: baseline={:?} heuristic={:?} mismatches={:?}",
-        &trial.baseline[1][1..=3],
-        &trial.adaptive[1][1..=3],
-        trial.adaptive_mismatches()
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -531,17 +464,15 @@ fn exact_matches_baseline_on_fixtures() {
     ] {
         for (aggr_name, aggr) in AGGREGATIONS {
             for memsize in 1..=5 {
-                for rule in EXACT_RULES {
-                    let trial = run_stream(aggr, memsize, &snapshots, Method::Exact(rule));
-                    let mismatches = trial.adaptive_mismatches();
-                    assert!(
-                        mismatches.iter().all(|w| w.is_empty()),
-                        "{name} aggr={aggr_name} memsize={memsize} rule={rule:?}: exact \
-                         disagrees with baseline at {mismatches:?}\nbaseline={:?}\nexact={:?}",
-                        trial.baseline,
-                        trial.adaptive
-                    );
-                }
+                let trial = run_stream(aggr, memsize, &snapshots);
+                let mismatches = trial.exact_mismatches();
+                assert!(
+                    mismatches.iter().all(|w| w.is_empty()),
+                    "{name} aggr={aggr_name} memsize={memsize}: exact disagrees with \
+                     baseline at {mismatches:?}\nbaseline={:?}\nexact={:?}",
+                    trial.baseline,
+                    trial.exact
+                );
             }
         }
     }
@@ -561,22 +492,20 @@ fn exact_matches_baseline_on_random_streams() {
                 let density_num = 1 + rng.below(6) as u64;
                 let snapshots = random_stream(&mut rng, n, snapshot_count, density_num, 8);
 
-                for rule in EXACT_RULES {
-                    let trial = run_stream(aggr, memsize, &snapshots, Method::Exact(rule));
-                    node_snapshots += trial
-                        .baseline
-                        .iter()
-                        .map(|s| s.iter().filter(|c| c.is_some()).count())
-                        .sum::<usize>();
+                let trial = run_stream(aggr, memsize, &snapshots);
+                node_snapshots += trial
+                    .baseline
+                    .iter()
+                    .map(|s| s.iter().filter(|c| c.is_some()).count())
+                    .sum::<usize>();
 
-                    for (i, wrong) in trial.adaptive_mismatches().iter().enumerate() {
-                        if !wrong.is_empty() {
-                            failures.push(format!(
-                                "aggr={aggr_name} memsize={memsize} seed={seed} rule={rule:?} \
-                                 snapshot={i}: nodes {wrong:?} wrong; baseline={:?} exact={:?}",
-                                trial.baseline[i], trial.adaptive[i]
-                            ));
-                        }
+                for (i, wrong) in trial.exact_mismatches().iter().enumerate() {
+                    if !wrong.is_empty() {
+                        failures.push(format!(
+                            "aggr={aggr_name} memsize={memsize} seed={seed} \
+                             snapshot={i}: nodes {wrong:?} wrong; baseline={:?} exact={:?}",
+                            trial.baseline[i], trial.exact[i]
+                        ));
                     }
                 }
             }
@@ -620,23 +549,21 @@ fn exact_matches_baseline_on_evolving_streams() {
                 let churn = 1 + rng.below(6); // 1..6 edge toggles per snapshot
                 let snapshots = evolving_stream(&mut rng, n, snapshot_count, density_num, 8, churn);
 
-                for rule in EXACT_RULES {
-                    let trial = run_stream(aggr, memsize, &snapshots, Method::Exact(rule));
-                    node_snapshots += trial
-                        .baseline
-                        .iter()
-                        .map(|s| s.iter().filter(|c| c.is_some()).count())
-                        .sum::<usize>();
+                let trial = run_stream(aggr, memsize, &snapshots);
+                node_snapshots += trial
+                    .baseline
+                    .iter()
+                    .map(|s| s.iter().filter(|c| c.is_some()).count())
+                    .sum::<usize>();
 
-                    for (i, wrong) in trial.adaptive_mismatches().iter().enumerate() {
-                        if !wrong.is_empty() {
-                            failures.push(format!(
-                                "aggr={aggr_name} memsize={memsize} seed={seed} n={n} \
-                                 density={density_num}/8 churn={churn} rule={rule:?} \
-                                 snapshot={i}: nodes {wrong:?} wrong; baseline={:?} exact={:?}",
-                                trial.baseline[i], trial.adaptive[i]
-                            ));
-                        }
+                for (i, wrong) in trial.exact_mismatches().iter().enumerate() {
+                    if !wrong.is_empty() {
+                        failures.push(format!(
+                            "aggr={aggr_name} memsize={memsize} seed={seed} n={n} \
+                             density={density_num}/8 churn={churn} \
+                             snapshot={i}: nodes {wrong:?} wrong; baseline={:?} exact={:?}",
+                            trial.baseline[i], trial.exact[i]
+                        ));
                     }
                 }
             }
@@ -679,24 +606,22 @@ fn exact_matches_baseline_deep_sweep() {
                 let density_num = 1 + rng.below(8) as u64; // 1/8 .. 8/8
                 let snapshots = random_stream(&mut rng, n, snapshot_count, density_num, 8);
 
-                for rule in EXACT_RULES {
-                    let trial = run_stream(aggr, memsize, &snapshots, Method::Exact(rule));
-                    streams += 1;
-                    node_snapshots += trial
-                        .baseline
-                        .iter()
-                        .map(|s| s.iter().filter(|c| c.is_some()).count())
-                        .sum::<usize>();
+                let trial = run_stream(aggr, memsize, &snapshots);
+                streams += 1;
+                node_snapshots += trial
+                    .baseline
+                    .iter()
+                    .map(|s| s.iter().filter(|c| c.is_some()).count())
+                    .sum::<usize>();
 
-                    for (i, wrong) in trial.adaptive_mismatches().iter().enumerate() {
-                        if !wrong.is_empty() {
-                            failures.push(format!(
-                                "aggr={aggr_name} memsize={memsize} seed={seed} n={n} \
-                                 density={density_num}/8 rule={rule:?} snapshot={i}: nodes \
-                                 {wrong:?} wrong; baseline={:?} exact={:?}",
-                                trial.baseline[i], trial.adaptive[i]
-                            ));
-                        }
+                for (i, wrong) in trial.exact_mismatches().iter().enumerate() {
+                    if !wrong.is_empty() {
+                        failures.push(format!(
+                            "aggr={aggr_name} memsize={memsize} seed={seed} n={n} \
+                             density={density_num}/8 snapshot={i}: nodes \
+                             {wrong:?} wrong; baseline={:?} exact={:?}",
+                            trial.baseline[i], trial.exact[i]
+                        ));
                     }
                 }
             }
@@ -721,52 +646,44 @@ fn exact_matches_baseline_deep_sweep() {
 // Oracle sensitivity: the harness must actually detect divergence.
 // ---------------------------------------------------------------------------
 
-/// The heuristic is known to be inexact, so a harness that reports zero mismatches
-/// across a broad random sweep is measuring nothing. This pins the harness's
-/// sensitivity before the exact method is written against it.
+/// That the comparison itself can fail.
+///
+/// Every exactness test above asserts an *absence* of mismatches, so all of them would pass
+/// just as loudly if `exact_mismatches` were broken and reported nothing. This injects a
+/// single wrong value into a trial that really did agree, and requires the comparison to
+/// find it — and to find it at the right node of the right snapshot.
+///
+/// This replaces an earlier self-test that used a known-divergent method as its source of
+/// disagreement. There is no longer a method here that disagrees with the baseline, so the
+/// disagreement has to be manufactured.
 #[test]
-fn harness_detects_heuristic_divergence() {
-    let mut total_mismatches = 0usize;
-    let mut total_nodes = 0usize;
-    let mut streams_with_divergence = 0usize;
-    let mut streams = 0usize;
+fn the_comparison_detects_an_injected_error() {
+    let snapshots = k4_minus_edge_stream();
+    let mut trial = run_stream(union_f, 5, &snapshots);
 
-    for (_, aggr) in AGGREGATIONS {
-        for memsize in [1usize, 3, 5] {
-            for seed in 0..40u64 {
-                let mut rng = Rng::new(seed * 104_729 + memsize as u64);
-                let n = 5 + rng.below(8);
-                let snapshot_count = 3 + rng.below(5);
-                let density_num = 2 + rng.below(5) as u64;
-                let snapshots = random_stream(&mut rng, n, snapshot_count, density_num, 8);
+    assert!(
+        trial.exact_mismatches().iter().all(|w| w.is_empty()),
+        "fixture was expected to agree before the injection"
+    );
 
-                let trial = run_stream(aggr, memsize, &snapshots, Method::Heuristic);
-                let wrong: usize = trial.adaptive_mismatches().iter().map(|w| w.len()).sum();
-                let nodes: usize = trial
-                    .baseline
-                    .iter()
-                    .map(|s| s.iter().filter(|c| c.is_some()).count())
-                    .sum();
+    // A node the baseline has an opinion about, so that the comparison is not skipping it
+    // for being absent.
+    let (snap, node) = (1usize, 1usize);
+    let truth = trial.baseline[snap][node].expect("fixture node should exist");
+    trial.exact[snap][node] = Some(truth + 1);
 
-                streams += 1;
-                total_nodes += nodes;
-                total_mismatches += wrong;
-                if wrong > 0 {
-                    streams_with_divergence += 1;
-                }
-            }
-        }
-    }
-
-    println!(
-        "heuristic: {total_mismatches}/{total_nodes} node-snapshots wrong \
-         ({:.2}%), {streams_with_divergence}/{streams} streams affected",
-        total_mismatches as f64 / total_nodes as f64 * 100.0
+    let found = trial.exact_mismatches();
+    assert_eq!(
+        found[snap],
+        vec![node],
+        "the comparison missed an injected error at snapshot {snap}, node {node}"
     );
     assert!(
-        total_mismatches > 0,
-        "the harness found no divergence at all in the heuristic, so it cannot be \
-         trusted to validate the exact method"
+        found
+            .iter()
+            .enumerate()
+            .all(|(i, w)| i == snap || w.is_empty()),
+        "the comparison invented mismatches outside the injected snapshot: {found:?}"
     );
 }
 
@@ -806,7 +723,11 @@ fn window_matches_the_unbounded_history_it_replaced() {
     // window and can never re-enter it, so they have to read as absent.
     let leaked = Window::for_test(0b111_00000, 5);
     assert!(!leaked.any(), "bits above the window leaked into union");
-    assert_eq!(leaked.count_ones(), 0, "bits above the window leaked into half");
+    assert_eq!(
+        leaked.count_ones(),
+        0,
+        "bits above the window leaked into half"
+    );
 
     // Eviction drops an entry whose window is empty, on the argument that an empty window
     // is indistinguishable from a neighbour never seen. That holds only where an empty
